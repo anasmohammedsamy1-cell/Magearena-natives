@@ -67,12 +67,12 @@ jobs:
           set -euo pipefail
           python3 -m pip install --quiet onnx onnxruntime==1.28.0
 
-          # Capture ops emitted by ORT's Fixed & Runtime graph optimizers (e.g. fused contrib ops)
-          mkdir -p opt_fixed opt_runtime
-          cp models/*.onnx opt_fixed/
-          cp models/*.onnx opt_runtime/
-          python3 -m onnxruntime.tools.convert_onnx_models_to_ort --optimization_style Fixed opt_fixed/
-          python3 -m onnxruntime.tools.convert_onnx_models_to_ort --optimization_style Runtime opt_runtime/
+          # Capture ops emitted by ORT's Fixed & Runtime graph optimizers for BOTH amd64 and arm
+          mkdir -p opt_amd64 opt_arm
+          python3 -m onnxruntime.tools.convert_onnx_models_to_ort \
+            --optimization_style Fixed Runtime --target_platform amd64 --output_dir opt_amd64 models/
+          python3 -m onnxruntime.tools.convert_onnx_models_to_ort \
+            --optimization_style Fixed Runtime --target_platform arm --output_dir opt_arm models/
 
           python3 - <<'PY'
           from collections import defaultdict
