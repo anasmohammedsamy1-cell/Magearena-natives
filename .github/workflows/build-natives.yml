@@ -386,6 +386,12 @@ jobs:
           git clone --depth 1 --branch "v${SHERPA_VERSION}" \
             https://github.com/k2-fsa/sherpa-onnx.git "$GITHUB_WORKSPACE/sherpa-src"
 
+          # Upstream sherpa-onnx-symbols.exp lists TTS & speaker diarization JNI symbols even when disabled;
+          # macOS ld fails on missing exported symbols, so strip those disabled entries before linking.
+          EXP_FILE="$GITHUB_WORKSPACE/sherpa-src/sherpa-onnx/jni/sherpa-onnx-symbols.exp"
+          grep -Ev 'GeneratedAudio|OfflineTts|OfflineSpeakerDiarization' "$EXP_FILE" > "${EXP_FILE}.tmp"
+          mv "${EXP_FILE}.tmp" "$EXP_FILE"
+
           export SHERPA_ONNXRUNTIME_INCLUDE_DIR="$GITHUB_WORKSPACE/ort-dist/include"
           export SHERPA_ONNXRUNTIME_LIB_DIR="$GITHUB_WORKSPACE/ort-dist/lib"
           mkdir -p "$GITHUB_WORKSPACE/sherpa-build" && cd "$GITHUB_WORKSPACE/sherpa-build"
@@ -407,7 +413,7 @@ jobs:
             -DSHERPA_ONNX_ENABLE_CHECK=OFF \
             -DSHERPA_ONNX_USE_PRE_INSTALLED_ONNXRUNTIME_IF_AVAILABLE=ON \
             -DCMAKE_CXX_FLAGS="-DSHERPA_ONNX_DISABLE_COREML" \
-            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-dead_strip -Wl,-rpath,@loader_path" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-dead_strip" \
             "$GITHUB_WORKSPACE/sherpa-src"
           cmake --build . --target sherpa-onnx-jni -j"$JOBS"
 
@@ -688,6 +694,7 @@ jobs:
           cd release-files
           sha256sum *.jar > SHA256SUMS.txt
           TOTAL=$(du -cb *.jar | tail -n1 | awk '{print $1}')
+          TOTAL_MIB=$(awk -v t="$TOTAL" 'BEGIN{printf "%.2f MiB", t/1048576}')
           {
             echo "## Mage Arena Minimal Native Libraries"
             echo ""
@@ -697,7 +704,7 @@ jobs:
             echo "- Windows targets built with static CRT (\`/MT\`, no VC++ Redistributable required)"
             echo "- macOS targets built with deployment target \`11.0\` (ad-hoc signed)"
             echo ""
-            echo "### File Sizes (Total 6-platform JARs: $(awk "BEGIN{printf \"%.2f MiB\", $TOTAL/1048576}"))"
+            echo "### File Sizes (Total 6-platform JARs: ${TOTAL_MIB})"
             echo '```'
             ls -lh *.jar
             echo '```'
@@ -712,11 +719,14 @@ jobs:
       - name: Create Release ${{ inputs.release_tag }}
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
-          gh release delete "${{ inputs.release_tag }}" --yes 2>/dev/null || true
+          gh release delete "${{ inputs.release_tag }}" --repo "$GH_REPO" --yes --cleanup-tag 2>/dev/null || true
           gh release create "${{ inputs.release_tag }}" \
             release-files/* \
+            --repo "$GH_REPO" \
+            --target "${{ github.sha }}" \
             --title "Mage Arena Minimal Natives ${{ inputs.release_tag }}" \
             --notes-file release-notes.md
