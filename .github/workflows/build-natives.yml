@@ -65,45 +65,60 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet onnx onnxruntime==1.28.2 || python3 -m pip install --quiet onnx onnxruntime
+          python3 -m pip install --quiet onnx onnxruntime==1.28.0
 
-          curl -fSL "https://raw.githubusercontent.com/microsoft/onnxruntime/v${ORT_VERSION}/tools/python/create_reduced_build_config.py" \
-            -o create_reduced_build_config.py
-          python3 create_reduced_build_config.py --format ONNX models/ raw.config
-
-          # Also capture ops emitted by ORT's Fixed & Runtime graph optimizers (e.g. fused contrib ops)
+          # Capture ops emitted by ORT's Fixed & Runtime graph optimizers (e.g. fused contrib ops)
           mkdir -p opt_fixed opt_runtime
           cp models/*.onnx opt_fixed/
           cp models/*.onnx opt_runtime/
-          python3 -m onnxruntime.tools.convert_onnx_models_to_ort --optimization_style Fixed opt_fixed/ || true
-          python3 -m onnxruntime.tools.convert_onnx_models_to_ort --optimization_style Runtime opt_runtime/ || true
+          python3 -m onnxruntime.tools.convert_onnx_models_to_ort --optimization_style Fixed opt_fixed/
+          python3 -m onnxruntime.tools.convert_onnx_models_to_ort --optimization_style Runtime opt_runtime/
 
           python3 - <<'PY'
           from collections import defaultdict
-          import glob, hashlib, pathlib
+          import glob, pathlib, onnx
 
           ops = defaultdict(set)
-          for path in ["raw.config"] + glob.glob("opt_*/required_operators*.config"):
-              if not pathlib.Path(path).is_file():
-                  continue
-              for line in pathlib.Path(path).read_text().splitlines():
+
+          def walk_graph(graph, domain_opset):
+              for node in graph.node:
+                  domain = node.domain if node.domain else "ai.onnx"
+                  if domain in domain_opset:
+                      ops[(domain, domain_opset[domain])].add(node.op_type)
+                  for attr in node.attribute:
+                      if attr.type == onnx.AttributeProto.GRAPH:
+                          walk_graph(attr.g, domain_opset)
+                      elif attr.type == onnx.AttributeProto.GRAPHS:
+                          for g in attr.graphs:
+                              walk_graph(g, domain_opset)
+
+          # 1. Extract all raw ONNX ops (including nested subgraphs such as Silero VAD If nodes)
+          for model_path in sorted(pathlib.Path("models").glob("*.onnx")):
+              m = onnx.load(str(model_path), load_external_data=False)
+              domain_opset = {(o.domain if o.domain else "ai.onnx"): int(o.version) for o in m.opset_import}
+              walk_graph(m.graph, domain_opset)
+
+          # 2. Merge ops emitted by ORT Fixed & Runtime optimizers
+          for path in sorted(glob.glob("opt_*/required_operators*.config")):
+              for line in pathlib.Path(path).read_text(encoding="utf-8").splitlines():
                   line = line.strip()
                   if not line or line.startswith("#"):
                       continue
                   parts = line.split(";")
                   if len(parts) < 3:
                       continue
-                  domain, opset = parts[0].strip(), parts[1].strip()
+                  domain, opset = parts[0].strip(), int(parts[1].strip())
                   for item in parts[2].split(","):
                       op = item.strip().split("{")[0].strip()
                       if op:
                           ops[(domain, opset)].add(op)
 
+          assert ops, "No ONNX operators were extracted!"
           lines = ["# Auto-generated merged operator list for Mage Arena (KWS int8 + Silero VAD)"]
           for (domain, opset) in sorted(ops):
               lines.append(f"{domain};{opset};{','.join(sorted(ops[(domain, opset)]))}")
           out = "\n".join(lines) + "\n"
-          pathlib.Path("required_operators.config").write_text(out)
+          pathlib.Path("required_operators.config").write_text(out, encoding="utf-8")
           print(out)
           PY
 
