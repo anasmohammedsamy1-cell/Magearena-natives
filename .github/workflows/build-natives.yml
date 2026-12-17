@@ -1,0 +1,699 @@
+name: Build Minimal Natives (Mage Arena)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish (e.g. v2.0.4-min.1)"
+        required: true
+        default: "v2.0.4-min.1"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-natives-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SHERPA_VERSION: "2.0.4"
+  ORT_VERSION: "1.28.2"
+  KWS_MODEL_NAME: "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+  KWS_MODEL_URL: "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2"
+  KWS_MODEL_SHA256: "f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a"
+  VAD_MODEL_URL: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
+  VAD_MODEL_SHA256: "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
+  SHERPA_JVM_URL: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-jvm-2.0.4.jar"
+  SHERPA_JVM_SHA256: "fcafcfc2f038d3b6837f6169fb1a1ff58fa67d75dc1461b0045a9f40669df899"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Inspect the 4 bundled .onnx models and generate required_operators.config
+  #    (merges raw ONNX ops + ORT graph-optimized ops so .onnx files load as-is).
+  # ---------------------------------------------------------------------------
+  ops-config:
+    name: Generate reduced-ops config
+    runs-on: ubuntu-24.04
+    outputs:
+      config_sha: ${{ steps.gen.outputs.config_sha }}
+    steps:
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download & verify KWS + Silero VAD models
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p models
+          curl -fSL "$KWS_MODEL_URL" -o kws.tar.bz2
+          echo "$KWS_MODEL_SHA256  kws.tar.bz2" | sha256sum -c -
+          tar -xjf kws.tar.bz2
+          cp "$KWS_MODEL_NAME"/encoder-*.int8.onnx models/
+          cp "$KWS_MODEL_NAME"/decoder-*.int8.onnx models/
+          cp "$KWS_MODEL_NAME"/joiner-*.int8.onnx models/
+          cp "$KWS_MODEL_NAME"/tokens.txt models/
+          cp "$KWS_MODEL_NAME"/test_wavs/0.wav models/
+
+          curl -fSL "$VAD_MODEL_URL" -o models/silero_vad.onnx
+          echo "$VAD_MODEL_SHA256  models/silero_vad.onnx" | sha256sum -c -
+          ls -lh models/
+
+      - name: Build merged required_operators.config
+        id: gen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet onnx onnxruntime==1.28.2 || python3 -m pip install --quiet onnx onnxruntime
+
+          curl -fSL "https://raw.githubusercontent.com/microsoft/onnxruntime/v${ORT_VERSION}/tools/python/create_reduced_build_config.py" \
+            -o create_reduced_build_config.py
+          python3 create_reduced_build_config.py --format ONNX models/ raw.config
+
+          # Also capture ops emitted by ORT's Fixed & Runtime graph optimizers (e.g. fused contrib ops)
+          mkdir -p opt_fixed opt_runtime
+          cp models/*.onnx opt_fixed/
+          cp models/*.onnx opt_runtime/
+          python3 -m onnxruntime.tools.convert_onnx_models_to_ort --optimization_style Fixed opt_fixed/ || true
+          python3 -m onnxruntime.tools.convert_onnx_models_to_ort --optimization_style Runtime opt_runtime/ || true
+
+          python3 - <<'PY'
+          from collections import defaultdict
+          import glob, hashlib, pathlib
+
+          ops = defaultdict(set)
+          for path in ["raw.config"] + glob.glob("opt_*/required_operators*.config"):
+              if not pathlib.Path(path).is_file():
+                  continue
+              for line in pathlib.Path(path).read_text().splitlines():
+                  line = line.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  parts = line.split(";")
+                  if len(parts) < 3:
+                      continue
+                  domain, opset = parts[0].strip(), parts[1].strip()
+                  for item in parts[2].split(","):
+                      op = item.strip().split("{")[0].strip()
+                      if op:
+                          ops[(domain, opset)].add(op)
+
+          lines = ["# Auto-generated merged operator list for Mage Arena (KWS int8 + Silero VAD)"]
+          for (domain, opset) in sorted(ops):
+              lines.append(f"{domain};{opset};{','.join(sorted(ops[(domain, opset)]))}")
+          out = "\n".join(lines) + "\n"
+          pathlib.Path("required_operators.config").write_text(out)
+          print(out)
+          PY
+
+          CONFIG_SHA=$(sha256sum required_operators.config | cut -c1-12)
+          echo "config_sha=$CONFIG_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Upload ops config & test models
+        uses: actions/upload-artifact@v4
+        with:
+          name: ops-config
+          path: |
+            required_operators.config
+            models/
+
+  # ---------------------------------------------------------------------------
+  # 2. Build reduced-ops ONNX Runtime + slim sherpa-onnx-jni for all 6 targets
+  # ---------------------------------------------------------------------------
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: ops-config
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            os_family: linux
+            arch: x64
+            docker_image: quay.io/pypa/manylinux_2_28_x86_64
+            onnx_lib: libonnxruntime.so
+            jni_lib: libsherpa-onnx-jni.so
+            can_smoke_test: true
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+            os_family: linux
+            arch: arm64
+            docker_image: quay.io/pypa/manylinux_2_28_aarch64
+            onnx_lib: libonnxruntime.so
+            jni_lib: libsherpa-onnx-jni.so
+            can_smoke_test: true
+          - platform: osx-x64
+            runner: macos-15-intel
+            os_family: macos
+            arch: x86_64
+            deploy_target: "11.0"
+            onnx_lib: libonnxruntime.dylib
+            jni_lib: libsherpa-onnx-jni.dylib
+            can_smoke_test: true
+          - platform: osx-aarch64
+            runner: macos-15
+            os_family: macos
+            arch: arm64
+            deploy_target: "11.0"
+            onnx_lib: libonnxruntime.dylib
+            jni_lib: libsherpa-onnx-jni.dylib
+            can_smoke_test: true
+          - platform: win-x64
+            runner: windows-2022
+            os_family: windows
+            arch: x64
+            vs_arch: x64
+            onnx_lib: onnxruntime.dll
+            jni_lib: sherpa-onnx-jni.dll
+            can_smoke_test: true
+          - platform: win-arm64
+            runner: windows-2022
+            os_family: windows
+            arch: arm64
+            vs_arch: ARM64
+            onnx_lib: onnxruntime.dll
+            jni_lib: sherpa-onnx-jni.dll
+            can_smoke_test: false
+
+    steps:
+      - name: Free disk space (Linux)
+        if: matrix.os_family == 'linux'
+        shell: bash
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/.ghcup || true
+          df -h /
+
+      - name: Setup Java 21 (for jni.h, jar, smoke test)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Python 3.12
+        if: matrix.os_family != 'linux'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download ops config & test models
+        uses: actions/download-artifact@v4
+        with:
+          name: ops-config
+          path: ${{ github.workspace }}/ops
+
+      # Cache built ORT so re-runs only rebuild sherpa-onnx if something fails later
+      - name: Restore cached reduced-ops ONNX Runtime
+        id: ort-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/ort-dist
+          key: ort-${{ env.ORT_VERSION }}-${{ matrix.platform }}-${{ needs.ops-config.outputs.config_sha }}-v1
+
+      # ---------- LINUX (manylinux_2_28 -> glibc >= 2.28 for broad distro support) ----------
+      - name: Build ORT & sherpa-onnx-jni (Linux / manylinux_2_28)
+        if: matrix.os_family == 'linux'
+        shell: bash
+        env:
+          ORT_CACHED: ${{ steps.ort-cache.outputs.cache-hit }}
+          DOCKER_IMAGE: ${{ matrix.docker_image }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/out"
+
+          if [ "$ORT_CACHED" != "true" ]; then
+            git clone --depth 1 --branch "v${ORT_VERSION}" --recursive --shallow-submodules \
+              https://github.com/microsoft/onnxruntime.git "$GITHUB_WORKSPACE/ort-src"
+            sed -i.bak '/SOVERSION/d' "$GITHUB_WORKSPACE/ort-src/cmake/onnxruntime.cmake"
+            sed -i.bak '/onnxruntime PROPERTIES VERSION/d' "$GITHUB_WORKSPACE/ort-src/cmake/onnxruntime.cmake"
+
+            docker run --rm \
+              -v "$GITHUB_WORKSPACE:/work" \
+              -e ORT_VERSION="$ORT_VERSION" \
+              "$DOCKER_IMAGE" bash -euo pipefail -c '
+                export PATH="/opt/python/cp312-cp312/bin:$PATH"
+                python3 -m pip install --quiet packaging "cmake<4" ninja
+                cd /work/ort-src
+                python3 tools/ci_build/build.py \
+                  --build_dir /work/ort-build \
+                  --config MinSizeRel \
+                  --cmake_generator Ninja \
+                  --update --build --parallel 3 \
+                  --skip_tests \
+                  --build_shared_lib \
+                  --skip_submodule_sync \
+                  --compile_no_warning_as_error \
+                  --disable_ml_ops \
+                  --enable_lto \
+                  --include_ops_by_config /work/ops/required_operators.config \
+                  --cmake_extra_defines onnxruntime_BUILD_UNIT_TESTS=OFF CMAKE_POLICY_VERSION_MINIMUM=3.5 \
+                  --allow_running_as_root
+
+                mkdir -p /work/ort-dist/lib /work/ort-dist/include
+                cp -L /work/ort-build/MinSizeRel/libonnxruntime.so /work/ort-dist/lib/libonnxruntime.so
+                patchelf --set-soname libonnxruntime.so /work/ort-dist/lib/libonnxruntime.so
+                patchelf --set-rpath "\$ORIGIN" /work/ort-dist/lib/libonnxruntime.so
+                strip -s /work/ort-dist/lib/libonnxruntime.so
+                cp -r include/onnxruntime/core/session/*.h /work/ort-dist/include/
+                cp include/onnxruntime/core/providers/cpu/cpu_provider_factory.h /work/ort-dist/include/ || true
+                chmod -R a+rX /work/ort-dist
+              '
+            sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE/ort-dist"
+            sudo rm -rf "$GITHUB_WORKSPACE/ort-src" "$GITHUB_WORKSPACE/ort-build"
+          fi
+
+          git clone --depth 1 --branch "v${SHERPA_VERSION}" \
+            https://github.com/k2-fsa/sherpa-onnx.git "$GITHUB_WORKSPACE/sherpa-src"
+
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -v "$JAVA_HOME:/opt/jdk:ro" \
+            "$DOCKER_IMAGE" bash -euo pipefail -c '
+              export PATH="/opt/python/cp312-cp312/bin:$PATH"
+              python3 -m pip install --quiet "cmake<4" ninja
+              export JAVA_HOME=/opt/jdk
+              export SHERPA_ONNXRUNTIME_INCLUDE_DIR=/work/ort-dist/include
+              export SHERPA_ONNXRUNTIME_LIB_DIR=/work/ort-dist/lib
+              mkdir -p /work/sherpa-build && cd /work/sherpa-build
+              cmake -G Ninja \
+                -DCMAKE_BUILD_TYPE=MinSizeRel \
+                -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+                -DBUILD_SHARED_LIBS=ON \
+                -DSHERPA_ONNX_ENABLE_JNI=ON \
+                -DSHERPA_ONNX_ENABLE_C_API=OFF \
+                -DSHERPA_ONNX_ENABLE_BINARY=OFF \
+                -DSHERPA_ONNX_ENABLE_PORTAUDIO=OFF \
+                -DSHERPA_ONNX_ENABLE_WEBSOCKET=OFF \
+                -DSHERPA_ONNX_ENABLE_TTS=OFF \
+                -DSHERPA_ONNX_ENABLE_SPEAKER_DIARIZATION=OFF \
+                -DSHERPA_ONNX_ENABLE_PYTHON=OFF \
+                -DSHERPA_ONNX_ENABLE_TESTS=OFF \
+                -DSHERPA_ONNX_ENABLE_CHECK=OFF \
+                -DSHERPA_ONNX_USE_PRE_INSTALLED_ONNXRUNTIME_IF_AVAILABLE=ON \
+                -DCMAKE_CXX_FLAGS="-ffunction-sections -fdata-sections" \
+                -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--gc-sections -Wl,-rpath,\$ORIGIN" \
+                /work/sherpa-src
+              cmake --build . --target sherpa-onnx-jni -j3
+              JNI_SO=$(find /work/sherpa-build -name "libsherpa-onnx-jni.so" | head -n1)
+              cp -L "$JNI_SO" /work/out/libsherpa-onnx-jni.so
+              cp -L /work/ort-dist/lib/libonnxruntime.so /work/out/libonnxruntime.so
+              patchelf --set-rpath "\$ORIGIN" /work/out/libsherpa-onnx-jni.so
+              strip -s /work/out/libsherpa-onnx-jni.so
+              echo "=== Max GLIBC / GLIBCXX symbols ==="
+              objdump -T /work/out/*.so | grep -oE "GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?" | sort -Vu | tail -n 5
+              objdump -T /work/out/*.so | grep -oE "GLIBCXX_[0-9]+\.[0-9]+(\.[0-9]+)?" | sort -Vu | tail -n 5 || true
+              echo "=== NEEDED ==="
+              readelf -d /work/out/*.so | grep -E "File:|SONAME|NEEDED|RPATH|RUNPATH"
+              chmod -R a+rX /work/out
+            '
+          sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE/ort-dist" "$GITHUB_WORKSPACE/out"
+          sudo rm -rf "$GITHUB_WORKSPACE/sherpa-src" "$GITHUB_WORKSPACE/sherpa-build"
+
+      # ---------- MACOS (x86_64 & arm64, deployment target 11.0, no CoreML) ----------
+      - name: Build ORT & sherpa-onnx-jni (macOS)
+        if: matrix.os_family == 'macos'
+        shell: bash
+        env:
+          ORT_CACHED: ${{ steps.ort-cache.outputs.cache-hit }}
+          ARCH: ${{ matrix.arch }}
+          DEPLOY_TARGET: ${{ matrix.deploy_target }}
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install ninja
+          python3 -m pip install --quiet packaging "cmake<4"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+
+          # Limit parallelism to 2 on 7 GB RAM M1 runners to avoid OOM
+          JOBS=2
+
+          if [ "$ORT_CACHED" != "true" ]; then
+            git clone --depth 1 --branch "v${ORT_VERSION}" --recursive --shallow-submodules \
+              https://github.com/microsoft/onnxruntime.git "$GITHUB_WORKSPACE/ort-src"
+            sed -i.bak '/SOVERSION/d' "$GITHUB_WORKSPACE/ort-src/cmake/onnxruntime.cmake"
+            sed -i.bak '/onnxruntime PROPERTIES VERSION/d' "$GITHUB_WORKSPACE/ort-src/cmake/onnxruntime.cmake"
+
+            cd "$GITHUB_WORKSPACE/ort-src"
+            python3 ./tools/ci_build/build.py \
+              --build_dir "$GITHUB_WORKSPACE/ort-build" \
+              --config MinSizeRel \
+              --cmake_generator Ninja \
+              --update --build --parallel "$JOBS" \
+              --skip_tests \
+              --build_shared_lib \
+              --skip_submodule_sync \
+              --compile_no_warning_as_error \
+              --disable_ml_ops \
+              --include_ops_by_config "$GITHUB_WORKSPACE/ops/required_operators.config" \
+              --apple_sysroot macosx \
+              --apple_deploy_target "$DEPLOY_TARGET" \
+              --cmake_extra_defines \
+                onnxruntime_BUILD_UNIT_TESTS=OFF \
+                CMAKE_OSX_ARCHITECTURES="$ARCH" \
+                CMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOY_TARGET" \
+                CMAKE_POLICY_VERSION_MINIMUM=3.5
+
+            mkdir -p "$GITHUB_WORKSPACE/ort-dist/lib" "$GITHUB_WORKSPACE/ort-dist/include"
+            cp -L "$GITHUB_WORKSPACE/ort-build/MinSizeRel/libonnxruntime.dylib" "$GITHUB_WORKSPACE/ort-dist/lib/libonnxruntime.dylib"
+            install_name_tool -id "@rpath/libonnxruntime.dylib" "$GITHUB_WORKSPACE/ort-dist/lib/libonnxruntime.dylib"
+            strip -x "$GITHUB_WORKSPACE/ort-dist/lib/libonnxruntime.dylib"
+            cp -r include/onnxruntime/core/session/*.h "$GITHUB_WORKSPACE/ort-dist/include/"
+            cp include/onnxruntime/core/providers/cpu/cpu_provider_factory.h "$GITHUB_WORKSPACE/ort-dist/include/" || true
+            cd "$GITHUB_WORKSPACE"
+            rm -rf "$GITHUB_WORKSPACE/ort-src" "$GITHUB_WORKSPACE/ort-build"
+          fi
+
+          cd "$GITHUB_WORKSPACE"
+          git clone --depth 1 --branch "v${SHERPA_VERSION}" \
+            https://github.com/k2-fsa/sherpa-onnx.git "$GITHUB_WORKSPACE/sherpa-src"
+
+          export SHERPA_ONNXRUNTIME_INCLUDE_DIR="$GITHUB_WORKSPACE/ort-dist/include"
+          export SHERPA_ONNXRUNTIME_LIB_DIR="$GITHUB_WORKSPACE/ort-dist/lib"
+          mkdir -p "$GITHUB_WORKSPACE/sherpa-build" && cd "$GITHUB_WORKSPACE/sherpa-build"
+          cmake -G Ninja \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_OSX_ARCHITECTURES="$ARCH" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOY_TARGET" \
+            -DBUILD_SHARED_LIBS=ON \
+            -DSHERPA_ONNX_ENABLE_JNI=ON \
+            -DSHERPA_ONNX_ENABLE_C_API=OFF \
+            -DSHERPA_ONNX_ENABLE_BINARY=OFF \
+            -DSHERPA_ONNX_ENABLE_PORTAUDIO=OFF \
+            -DSHERPA_ONNX_ENABLE_WEBSOCKET=OFF \
+            -DSHERPA_ONNX_ENABLE_TTS=OFF \
+            -DSHERPA_ONNX_ENABLE_SPEAKER_DIARIZATION=OFF \
+            -DSHERPA_ONNX_ENABLE_PYTHON=OFF \
+            -DSHERPA_ONNX_ENABLE_TESTS=OFF \
+            -DSHERPA_ONNX_ENABLE_CHECK=OFF \
+            -DSHERPA_ONNX_USE_PRE_INSTALLED_ONNXRUNTIME_IF_AVAILABLE=ON \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-dead_strip -Wl,-rpath,@loader_path" \
+            "$GITHUB_WORKSPACE/sherpa-src"
+          cmake --build . --target sherpa-onnx-jni -j"$JOBS"
+
+          JNI_DYLIB=$(find "$GITHUB_WORKSPACE/sherpa-build" -name "libsherpa-onnx-jni.dylib" | head -n1)
+          cp -L "$JNI_DYLIB" "$GITHUB_WORKSPACE/out/libsherpa-onnx-jni.dylib"
+          cp -L "$GITHUB_WORKSPACE/ort-dist/lib/libonnxruntime.dylib" "$GITHUB_WORKSPACE/out/libonnxruntime.dylib"
+          install_name_tool -add_rpath "@loader_path" "$GITHUB_WORKSPACE/out/libsherpa-onnx-jni.dylib" 2>/dev/null || true
+          strip -x "$GITHUB_WORKSPACE/out/libsherpa-onnx-jni.dylib"
+          # Re-apply ad-hoc code signature after strip/install_name_tool (required on Apple Silicon)
+          codesign --force --sign - "$GITHUB_WORKSPACE/out/libonnxruntime.dylib"
+          codesign --force --sign - "$GITHUB_WORKSPACE/out/libsherpa-onnx-jni.dylib"
+          otool -L "$GITHUB_WORKSPACE/out/"*.dylib
+          cd "$GITHUB_WORKSPACE"
+          rm -rf "$GITHUB_WORKSPACE/sherpa-src" "$GITHUB_WORKSPACE/sherpa-build"
+
+      # ---------- WINDOWS (x64 & arm64 via VS 2022, static CRT /MT) ----------
+      - name: Build ORT & sherpa-onnx-jni (Windows)
+        if: matrix.os_family == 'windows'
+        shell: bash
+        env:
+          ORT_CACHED: ${{ steps.ort-cache.outputs.cache-hit }}
+          ARCH: ${{ matrix.arch }}
+          VS_ARCH: ${{ matrix.vs_arch }}
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet packaging "cmake<4"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          WS=$(cygpath -m "$GITHUB_WORKSPACE")
+
+          if [ "$ORT_CACHED" != "true" ]; then
+            git config --global core.longpaths true
+            git clone --depth 1 --branch "v${ORT_VERSION}" --recursive --shallow-submodules \
+              https://github.com/microsoft/onnxruntime.git "$GITHUB_WORKSPACE/ort-src"
+
+            ARM_FLAG=""
+            if [ "$ARCH" = "arm64" ]; then
+              ARM_FLAG="--arm64"
+            fi
+
+            cd "$GITHUB_WORKSPACE/ort-src"
+            python ./tools/ci_build/build.py \
+              --build_dir "$WS/ort-build" \
+              --config MinSizeRel \
+              --cmake_generator "Visual Studio 17 2022" \
+              $ARM_FLAG \
+              --update --build --parallel 2 \
+              --skip_tests \
+              --build_shared_lib \
+              --skip_submodule_sync \
+              --compile_no_warning_as_error \
+              --enable_msvc_static_runtime \
+              --disable_memleak_checker \
+              --disable_ml_ops \
+              --include_ops_by_config "$WS/ops/required_operators.config" \
+              --cmake_extra_defines onnxruntime_BUILD_UNIT_TESTS=OFF CMAKE_POLICY_VERSION_MINIMUM=3.5
+
+            mkdir -p "$GITHUB_WORKSPACE/ort-dist/lib" "$GITHUB_WORKSPACE/ort-dist/include"
+            ORT_DLL=$(find "$GITHUB_WORKSPACE/ort-build" -name "onnxruntime.dll" | head -n1)
+            ORT_LIB=$(find "$GITHUB_WORKSPACE/ort-build" -name "onnxruntime.lib" | head -n1)
+            cp "$ORT_DLL" "$GITHUB_WORKSPACE/ort-dist/lib/onnxruntime.dll"
+            cp "$ORT_LIB" "$GITHUB_WORKSPACE/ort-dist/lib/onnxruntime.lib"
+            cp -r include/onnxruntime/core/session/*.h "$GITHUB_WORKSPACE/ort-dist/include/"
+            cp include/onnxruntime/core/providers/cpu/cpu_provider_factory.h "$GITHUB_WORKSPACE/ort-dist/include/" || true
+            cd "$GITHUB_WORKSPACE"
+            rm -rf "$GITHUB_WORKSPACE/ort-src" "$GITHUB_WORKSPACE/ort-build"
+          fi
+
+          cd "$GITHUB_WORKSPACE"
+          git clone --depth 1 --branch "v${SHERPA_VERSION}" \
+            https://github.com/k2-fsa/sherpa-onnx.git "$GITHUB_WORKSPACE/sherpa-src"
+
+          # Fix upstream sherpa-onnx/cmake/onnxruntime.cmake so WIN32 CPU pre-installed ORT sets both DLL & IMPLIB
+          python - <<'PY'
+          import pathlib
+          p = pathlib.Path("sherpa-src/cmake/onnxruntime.cmake")
+          txt = p.read_text(encoding="utf-8")
+          old = "\n".join([
+              "      if(SHERPA_ONNX_ENABLE_GPU)",
+              "        set(location_onnxruntime_lib $ENV{SHERPA_ONNXRUNTIME_LIB_DIR}/onnxruntime.dll)",
+              "        set(location_onnxruntime_lib2 $ENV{SHERPA_ONNXRUNTIME_LIB_DIR}/onnxruntime.lib)",
+              "      else()",
+              "        set(location_onnxruntime_lib $ENV{SHERPA_ONNXRUNTIME_LIB_DIR}/onnxruntime.lib)",
+          ])
+          new = "\n".join([
+              "      set(location_onnxruntime_lib $ENV{SHERPA_ONNXRUNTIME_LIB_DIR}/onnxruntime.dll)",
+              "      set(location_onnxruntime_lib2 $ENV{SHERPA_ONNXRUNTIME_LIB_DIR}/onnxruntime.lib)",
+              "      if(NOT SHERPA_ONNX_ENABLE_GPU)",
+          ])
+          assert old in txt, "Expected WIN32 block not found in cmake/onnxruntime.cmake"
+          p.write_text(txt.replace(old, new, 1), encoding="utf-8")
+          print("Patched WIN32 pre-installed onnxruntime.cmake successfully.")
+          PY
+
+          export SHERPA_ONNXRUNTIME_INCLUDE_DIR="$WS/ort-dist/include"
+          export SHERPA_ONNXRUNTIME_LIB_DIR="$WS/ort-dist/lib"
+          mkdir -p "$GITHUB_WORKSPACE/sherpa-build" && cd "$GITHUB_WORKSPACE/sherpa-build"
+          cmake \
+            -G "Visual Studio 17 2022" -A "$VS_ARCH" \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DBUILD_SHARED_LIBS=ON \
+            -DSHERPA_ONNX_USE_STATIC_CRT=ON \
+            -DSHERPA_ONNX_ENABLE_JNI=ON \
+            -DSHERPA_ONNX_ENABLE_C_API=OFF \
+            -DSHERPA_ONNX_ENABLE_BINARY=OFF \
+            -DSHERPA_ONNX_ENABLE_PORTAUDIO=OFF \
+            -DSHERPA_ONNX_ENABLE_WEBSOCKET=OFF \
+            -DSHERPA_ONNX_ENABLE_TTS=OFF \
+            -DSHERPA_ONNX_ENABLE_SPEAKER_DIARIZATION=OFF \
+            -DSHERPA_ONNX_ENABLE_PYTHON=OFF \
+            -DSHERPA_ONNX_ENABLE_TESTS=OFF \
+            -DSHERPA_ONNX_ENABLE_CHECK=OFF \
+            -DSHERPA_ONNX_USE_PRE_INSTALLED_ONNXRUNTIME_IF_AVAILABLE=ON \
+            "$WS/sherpa-src"
+          cmake --build . --config MinSizeRel --target sherpa-onnx-jni -- -m:2
+
+          JNI_DLL=$(find "$GITHUB_WORKSPACE/sherpa-build" -name "sherpa-onnx-jni.dll" | head -n1)
+          cp "$JNI_DLL" "$GITHUB_WORKSPACE/out/sherpa-onnx-jni.dll"
+          cp "$GITHUB_WORKSPACE/ort-dist/lib/onnxruntime.dll" "$GITHUB_WORKSPACE/out/onnxruntime.dll"
+          cd "$GITHUB_WORKSPACE"
+          rm -rf "$GITHUB_WORKSPACE/sherpa-src" "$GITHUB_WORKSPACE/sherpa-build"
+
+      # ---------- PACKAGE + SMOKE TEST ----------
+      - name: Verify no GPL espeak symbols & package native JAR
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          ONNX_LIB: ${{ matrix.onnx_lib }}
+          JNI_LIB: ${{ matrix.jni_lib }}
+        run: |
+          set -euo pipefail
+          ls -lh "$GITHUB_WORKSPACE/out/"
+          PY_BIN=$(command -v python3 || command -v python)
+          "$PY_BIN" - <<'PY'
+          import pathlib, sys
+          for f in pathlib.Path("out").iterdir():
+              data = f.read_bytes()
+              for marker in (b"espeak_Initialize", b"espeak_Synth", b"espeak_TextToPhonemes"):
+                  if marker in data:
+                      sys.exit(f"ERROR: Found forbidden GPL marker {marker} in {f}")
+          print("OK: Zero espeak-ng symbols.")
+          PY
+
+          STAGE="$GITHUB_WORKSPACE/stage"
+          mkdir -p "$STAGE/sherpa-onnx/native/$PLATFORM" "$GITHUB_WORKSPACE/dist"
+          cp "$GITHUB_WORKSPACE/out/$ONNX_LIB" "$STAGE/sherpa-onnx/native/$PLATFORM/"
+          cp "$GITHUB_WORKSPACE/out/$JNI_LIB" "$STAGE/sherpa-onnx/native/$PLATFORM/"
+
+          JAR_NAME="sherpa-onnx-native-lib-${PLATFORM}-${SHERPA_VERSION}.jar"
+          jar --create --file "$GITHUB_WORKSPACE/dist/$JAR_NAME" -C "$STAGE" .
+          ls -lh "$GITHUB_WORKSPACE/dist/$JAR_NAME"
+
+      - name: Real JNI smoke test (KWS + Silero VAD)
+        if: matrix.can_smoke_test
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          ONNX_LIB: ${{ matrix.onnx_lib }}
+          JNI_LIB: ${{ matrix.jni_lib }}
+        run: |
+          set -euo pipefail
+          curl -fSL "$SHERPA_JVM_URL" -o sherpa-jvm.jar
+          if command -v sha256sum >/dev/null; then
+            echo "$SHERPA_JVM_SHA256  sherpa-jvm.jar" | sha256sum -c -
+          else
+            echo "$SHERPA_JVM_SHA256  sherpa-jvm.jar" | shasum -a 256 -c -
+          fi
+
+          touch "$GITHUB_WORKSPACE/ops/models/empty.txt"
+          cat <<'EOF' > SmokeTest.java
+          import com.k2fsa.sherpa.onnx.*;
+          import java.nio.ByteBuffer;
+          import java.nio.ByteOrder;
+          import java.nio.file.*;
+          public class SmokeTest {
+              public static void main(String[] args) throws Exception {
+                  Path out = Path.of(args[0]).toAbsolutePath();
+                  Path mdir = Path.of(args[1]).toAbsolutePath();
+                  LibraryLoader.setAutoLoadEnabled(false);
+                  System.load(out.resolve(args[2]).toString());
+                  System.load(out.resolve(args[3]).toString());
+
+                  var silero = SileroVadModelConfig.builder()
+                      .setModel(mdir.resolve("silero_vad.onnx").toString())
+                      .setThreshold(0.25f).setWindowSize(512).build();
+                  Vad vad = new Vad(VadModelConfig.builder()
+                      .setSileroVadModelConfig(silero).setSampleRate(16000).setNumThreads(1).build());
+                  float silProb = vad.compute(new float[512]);
+                  if (silProb >= 0.25f) throw new AssertionError("Silence prob too high: " + silProb);
+
+                  var trans = OnlineTransducerModelConfig.builder()
+                      .setEncoder(mdir.resolve("encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx").toString())
+                      .setDecoder(mdir.resolve("decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx").toString())
+                      .setJoiner(mdir.resolve("joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx").toString())
+                      .build();
+                  var mc = OnlineModelConfig.builder()
+                      .setTransducer(trans).setTokens(mdir.resolve("tokens.txt").toString())
+                      .setNumThreads(1).build();
+                  var kc = KeywordSpotterConfig.builder()
+                      .setOnlineModelConfig(mc)
+                      .setKeywordsFile(mdir.resolve("empty.txt").toString()).build();
+                  KeywordSpotter kws = new KeywordSpotter(kc);
+                  OnlineStream st = kws.createStream("\u2581 L IGHT \u2581UP :1.50 #0.25 @light_up");
+
+                  byte[] wav = Files.readAllBytes(mdir.resolve("0.wav"));
+                  int pos = 12;
+                  float[] samples = null;
+                  while (pos + 8 <= wav.length) {
+                      String id = new String(wav, pos, 4);
+                      int sz = ByteBuffer.wrap(wav, pos + 4, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+                      if ("data".equals(id)) {
+                          int n = Math.min(sz, wav.length - pos - 8) / 2;
+                          samples = new float[n];
+                          ByteBuffer bb = ByteBuffer.wrap(wav, pos + 8, n * 2).order(ByteOrder.LITTLE_ENDIAN);
+                          for (int i = 0; i < n; i++) samples[i] = bb.getShort() / 32768.0f;
+                          break;
+                      }
+                      pos += 8 + sz;
+                  }
+                  st.acceptWaveform(samples, 16000);
+                  st.acceptWaveform(new float[8000], 16000);
+                  boolean hit = false;
+                  while (kws.isReady(st)) {
+                      kws.decode(st);
+                      String kw = kws.getResult(st).getKeyword();
+                      if (kw != null && kw.contains("light_up")) hit = true;
+                  }
+                  boolean vadHit = false;
+                  for (int i = 0; i + 512 <= samples.length; i += 512) {
+                      float[] w = new float[512];
+                      System.arraycopy(samples, i, w, 0, 512);
+                      if (vad.compute(w) >= 0.25f) vadHit = true;
+                  }
+                  st.release(); kws.release(); vad.release();
+                  if (!hit) throw new AssertionError("KWS failed to detect light_up in 0.wav!");
+                  if (!vadHit) throw new AssertionError("VAD failed to detect speech in 0.wav!");
+                  System.out.println("SMOKE TEST PASSED (silProb=" + silProb + ", KWS=light_up, VAD=speech)");
+              }
+          }
+          EOF
+          javac -encoding UTF-8 -cp sherpa-jvm.jar SmokeTest.java
+          CP_SEP=":"
+          if [ "${{ matrix.os_family }}" = "windows" ]; then CP_SEP=";"; fi
+          java -cp ".${CP_SEP}sherpa-jvm.jar" SmokeTest "$GITHUB_WORKSPACE/out" "$GITHUB_WORKSPACE/ops/models" "$ONNX_LIB" "$JNI_LIB"
+
+      - name: Upload native JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.platform }}
+          path: ${{ github.workspace }}/dist/*.jar
+
+  # ---------------------------------------------------------------------------
+  # 3. Publish all 6 JARs + SHA256SUMS.txt + size report as a GitHub Release
+  # ---------------------------------------------------------------------------
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all native JARs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: release-files
+
+      - name: Compute SHA-256 & size summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-files
+          sha256sum *.jar > SHA256SUMS.txt
+          TOTAL=$(du -cb *.jar | tail -n1 | awk '{print $1}')
+          {
+            echo "## Mage Arena Minimal Native Libraries"
+            echo ""
+            echo "- \`sherpa-onnx\`: \`v${SHERPA_VERSION}\` (JNI only: TTS, diarization, PortAudio, WebSocket, C API, and CLI binaries disabled)"
+            echo "- \`onnxruntime\`: \`v${ORT_VERSION}\` (\`MinSizeRel\`, reduced operators for KWS int8 + Silero VAD, \`--disable_ml_ops\`)"
+            echo "- Linux targets built inside \`manylinux_2_28\` (\`glibc >= 2.28\`)"
+            echo "- Windows targets built with static CRT (\`/MT\`, no VC++ Redistributable required)"
+            echo "- macOS targets built with deployment target \`11.0\` (ad-hoc signed)"
+            echo ""
+            echo "### File Sizes (Total 6-platform JARs: $(awk "BEGIN{printf \"%.2f MiB\", $TOTAL/1048576}"))"
+            echo '```'
+            ls -lh *.jar
+            echo '```'
+            echo ""
+            echo "### SHA-256"
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } > ../release-notes.md
+          cat ../release-notes.md
+
+      - name: Create Release ${{ inputs.release_tag }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release delete "${{ inputs.release_tag }}" --yes 2>/dev/null || true
+          gh release create "${{ inputs.release_tag }}" \
+            release-files/* \
+            --title "Mage Arena Minimal Natives ${{ inputs.release_tag }}" \
+            --notes-file release-notes.md
