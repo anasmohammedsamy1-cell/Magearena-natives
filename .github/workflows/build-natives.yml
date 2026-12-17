@@ -252,7 +252,7 @@ jobs:
               -e ORT_VERSION="$ORT_VERSION" \
               "$DOCKER_IMAGE" bash -euo pipefail -c '
                 export PATH="/opt/python/cp312-cp312/bin:$PATH"
-                python3 -m pip install --quiet packaging "cmake<4" ninja
+                python3 -m pip install --quiet packaging flatbuffers numpy "cmake<4" ninja
                 cd /work/ort-src
                 python3 tools/ci_build/build.py \
                   --build_dir /work/ort-build \
@@ -340,7 +340,7 @@ jobs:
         run: |
           set -euo pipefail
           HOMEBREW_NO_AUTO_UPDATE=1 brew install ninja
-          python3 -m pip install --quiet packaging "cmake<4"
+          python3 -m pip install --quiet packaging flatbuffers numpy "cmake<4"
           mkdir -p "$GITHUB_WORKSPACE/out"
 
           # Limit parallelism to 2 on 7 GB RAM M1 runners to avoid OOM
@@ -432,7 +432,7 @@ jobs:
           VS_ARCH: ${{ matrix.vs_arch }}
         run: |
           set -euo pipefail
-          python -m pip install --quiet packaging "cmake<4"
+          python -m pip install --quiet packaging flatbuffers numpy "cmake<4"
           mkdir -p "$GITHUB_WORKSPACE/out"
           WS=$(cygpath -m "$GITHUB_WORKSPACE")
 
