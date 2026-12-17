@@ -221,10 +221,10 @@ jobs:
           name: ops-config
           path: ${{ github.workspace }}/ops
 
-      # Cache built ORT so re-runs only rebuild sherpa-onnx if something fails later
+      # Cache built ORT so re-runs only rebuild sherpa-onnx if something fails later (saves even on job failure)
       - name: Restore cached reduced-ops ONNX Runtime
         id: ort-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/ort-dist
           key: ort-${{ env.ORT_VERSION }}-${{ matrix.platform }}-${{ needs.ops-config.outputs.config_sha }}-v1
@@ -406,6 +406,7 @@ jobs:
             -DSHERPA_ONNX_ENABLE_TESTS=OFF \
             -DSHERPA_ONNX_ENABLE_CHECK=OFF \
             -DSHERPA_ONNX_USE_PRE_INSTALLED_ONNXRUNTIME_IF_AVAILABLE=ON \
+            -DCMAKE_CXX_FLAGS="-DSHERPA_ONNX_DISABLE_COREML" \
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-dead_strip -Wl,-rpath,@loader_path" \
             "$GITHUB_WORKSPACE/sherpa-src"
           cmake --build . --target sherpa-onnx-jni -j"$JOBS"
@@ -528,6 +529,13 @@ jobs:
           cp "$GITHUB_WORKSPACE/ort-dist/lib/onnxruntime.dll" "$GITHUB_WORKSPACE/out/onnxruntime.dll"
           cd "$GITHUB_WORKSPACE"
           rm -rf "$GITHUB_WORKSPACE/sherpa-src" "$GITHUB_WORKSPACE/sherpa-build"
+
+      - name: Save cached reduced-ops ONNX Runtime (even if later step fails)
+        if: always() && steps.ort-cache.outputs.cache-hit != 'true' && hashFiles('ort-dist/lib/*') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/ort-dist
+          key: ort-${{ env.ORT_VERSION }}-${{ matrix.platform }}-${{ needs.ops-config.outputs.config_sha }}-v1
 
       # ---------- PACKAGE + SMOKE TEST ----------
       - name: Verify no GPL espeak symbols & package native JAR
